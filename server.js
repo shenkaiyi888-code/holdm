@@ -39,16 +39,20 @@ const XIU_PROMPT_FILE = path.join(__dirname, 'xiu-prompt.md');
 const XIU_LIMIT = Math.max(1, +process.env.XIU_DAILY_LIMIT || 300);
 const xiuFails = new Map();
 const xiuUse = {day:'', count:0, inflight:0};
-function clientIp(req){ return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(); }
+/* Render's proxy appends the real address, so trust the last X-Forwarded-For entry, not the first one the client can write. */
+function clientIp(req){ const f = String(req.headers['x-forwarded-for'] || '').split(',').map(s => s.trim()).filter(Boolean); return f.length ? f[f.length - 1] : String(req.socket.remoteAddress || ''); }
+const xiuAllFails = [];
 function xiuAuth(req){
   const want = process.env.XIU_PASSWORD || '';
   if (!want) return {status:503, error:'服务器还没设置 XIU_PASSWORD'};
   const ip = clientIp(req), now = Date.now();
+  while (xiuAllFails.length && now - xiuAllFails[0] > 10 * 60000) xiuAllFails.shift();
+  xiuFails.forEach((v, k) => { if (!v.length || now - v[v.length - 1] > 10 * 60000) xiuFails.delete(k); });
   const fails = (xiuFails.get(ip) || []).filter(t => now - t < 10 * 60000);
-  if (fails.length >= 8){ xiuFails.set(ip, fails); return {status:429, error:'口令错太多次了，十分钟后再试'}; }
+  if (fails.length >= 8 || xiuAllFails.length >= 40) return {status:429, error:'口令错太多次了，十分钟后再试'};
   const got = Buffer.from(String(req.headers['x-xiu-pass'] || ''));
   const a = crypto.createHash('sha256').update(got).digest(), b = crypto.createHash('sha256').update(want).digest();
-  if (!crypto.timingSafeEqual(a, b)){ fails.push(now); xiuFails.set(ip, fails); return {status:403, error:'口令不对'}; }
+  if (!crypto.timingSafeEqual(a, b)){ fails.push(now); xiuFails.set(ip, fails); xiuAllFails.push(now); return {status:403, error:'口令不对'}; }
   xiuFails.delete(ip);
   return null;
 }
@@ -68,6 +72,7 @@ async function xiuTurn(req, res){
   if (xiuUse.inflight >= 2) return json(res, 429, {error:'上一回合还没写完，稍等'});
   xiuUse.count++; xiuUse.inflight++;
   const ctrl = new AbortController();
+  let wrote = false;
   res.on('close', () => { if (!res.writableEnded) ctrl.abort(); });
   try {
     const up = await fetch((process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com') + '/chat/completions', {
@@ -88,22 +93,25 @@ async function xiuTurn(req, res){
     res.writeHead(200, {'Content-Type':'text/plain; charset=utf-8', 'Cache-Control':'no-store', 'X-Accel-Buffering':'no'});
     const dec = new TextDecoder();
     let buf = '';
+    const line = l => {
+      l = l.trim();
+      if (!l.startsWith('data:')) return;
+      const data = l.slice(5).trim();
+      if (data === '[DONE]') return;
+      try {
+        const c = JSON.parse(data).choices?.[0]?.delta?.content;
+        if (c){ res.write(c); wrote = true; }
+      } catch (e) {}
+    };
     for await (const chunk of up.body){
       buf += dec.decode(chunk, {stream:true});
       let i;
-      while ((i = buf.indexOf('\n')) >= 0){
-        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
-        if (!line.startsWith('data:')) continue;
-        const data = line.slice(5).trim();
-        if (data === '[DONE]') continue;
-        try {
-          const c = JSON.parse(data).choices?.[0]?.delta?.content;
-          if (c) res.write(c);
-        } catch (e) {}
-      }
+      while ((i = buf.indexOf('\n')) >= 0){ line(buf.slice(0, i)); buf = buf.slice(i + 1); }
     }
+    line(buf + dec.decode());
     res.end();
   } catch (e) {
+    if (!wrote) xiuUse.count--;
     if (!res.headersSent) json(res, 502, {error:'连不上 DeepSeek：' + e.message});
     else res.end();
   } finally {

@@ -161,10 +161,15 @@
       if (str(n['境界'], 12)) o.realm = str(n['境界'], 12);
       if (str(n['门派'], 16)) o.sect = str(n['门派'], 16);
       if (str(n['性格'], 16)) o.trait = str(n['性格'], 16);
-      if (RELATIONS.includes(n['关系'])) o.rel = n['关系'];
+      if (RELATIONS.includes(n['关系'])){
+        // becoming partners needs favour 60 by the rules; a partner named by the story starts there
+        if (n['关系'] === '道侣' && o.rel !== '道侣') o.becamePartner = pre.turn;
+        o.rel = n['关系'];
+      }
       if (str(n.note, 80)) o.note = str(n.note, 80);
       o.fav = clamp(Math.round(o.fav + clamp(num(n['好感变化']), -100, 100)), -100, 100);
-      o.seen = pre.turn;
+      if (o.rel === '道侣' && o.becamePartner === pre.turn) o.fav = Math.max(o.fav, 60);
+      o.seen = o.coolAt = pre.turn;
       if (n.dead === true) o.dead = true;
     });
     (Array.isArray(out.souls_add) ? out.souls_add : []).slice(0, 20).forEach(s => {
@@ -188,7 +193,7 @@
     if (out.breakthrough === '成功' && st.stage === 3 && st.realm < REALMS.length - 1){
       st.realm++; st.stage = 0; st.xiu = 0; st.hp = 100; st.mp = 100;
       notes.push(`突破成功，晋入${realmText(st)}`);
-    } else if (out.breakthrough === '失败'){
+    } else if (out.breakthrough === '失败' && st.stage === 3){
       st.xiu = Math.min(st.xiu, 50); st.hp -= 30;
       notes.push('突破失败，修为跌回圆满五成');
     }
@@ -197,15 +202,23 @@
     const retreat = clamp(Math.round(num(out.retreat)), 0, 10);
     const cultivate = retreat ? retreat : (num(out.cultivate) > 0 ? 1 : 0);
     const turns = Math.max(1, retreat);
-    let gained = 0;
+    let gained = 0, retreatDone = 0;
     for (let i = 0; i < turns; i++){
       if (i > 0){
         st.turn++;
+        coolPartners(st, notes);
         if (backlashRate(st)){
           const roll = d100(rng), rate = backlashRate(st);
-          if (roll <= rate){ st.backlashFails++; notes.push(`闭关第${i + 1}个月魂幡反噬（骰${roll}）`); st.pending.push(`闭关期间第${i + 1}个月发生魂幡反噬，连续第${st.backlashFails}次，下一段叙事须写出后果`); }
-          else st.backlashFails = 0;
+          if (roll <= rate){
+            st.backlashFails++; notes.push(`闭关第${i + 1}个月魂幡反噬（骰${roll}）`);
+            st.pending.push(`闭关第${i + 1}个月发生魂幡反噬，连续第${st.backlashFails}次，闭关被迫中断${st.backlashFails >= 3 ? '，触发魂幡反噬结局' : '，下一段叙事须写出后果'}`);
+          } else st.backlashFails = 0;
         }
+        if (st.turn % 5 === 0 && partners(st).length){
+          const risk = shuraRisk(st), roll = d100(rng);
+          if (roll <= risk){ notes.push('闭关中修罗场'); st.pending.push(`闭关第${i + 1}个月修罗场检定触发（风险${risk}%，骰${roll}）：有道侣找上了门，闭关被迫中断`); }
+        }
+        if (st.pending.some(x => /闭关被迫中断/.test(x))){ st.days += (i + 1) * 30; retreatDone = i + 1; break; }
       }
       if (i < cultivate && st.hp > 0){
         const rr = realmOf(st);
@@ -219,8 +232,8 @@
       if (tookPill && i === 0) st.noPill = 0;
       else if (++st.noPill >= 3){ st.noPill = 0; st.tox -= 2; }
     }
-    if (gained) notes.push(`${retreat ? '闭关' + retreat + '个月' : '打坐'}修为+${r1(gained)}%`);
-    st.days += retreat ? retreat * 30 : clamp(Math.round(num(out.days)), 0, 3650);
+    if (gained) notes.push(`${retreat ? '闭关' + (retreatDone || retreat) + '个月' : '打坐'}修为+${r1(gained)}%`);
+    if (!retreatDone) st.days += retreat ? retreat * 30 : clamp(Math.round(num(out.days)), 0, 3650);
 
     /* small stages advance by themselves; the last one waits for a breakthrough */
     while (st.xiu >= 100 && st.stage < 3){ st.xiu -= 100; st.stage++; notes.push(`进阶${realmText(st)}`); }
@@ -235,19 +248,7 @@
     st.tox = clamp(r1(st.tox), 0, 100);
     st.sense = clamp(Math.round(st.sense), 0, cap);
 
-    /* partners who are left alone too long cool off; under 20 they leave */
-    Object.values(st.npcs).forEach(n => {
-      if (n.dead) return;
-      if (n.rel === '道侣' && st.turn - n.seen >= 15){
-        n.fav = Math.max(-100, n.fav - 10); n.seen = st.turn;
-        st.pending.push(`道侣${n.name}已超过15回合未见面，好感降到${n.fav}`);
-      }
-      if (n.rel === '道侣' && n.fav < 20){
-        n.rel = '仇人';
-        st.pending.push(`道侣${n.name}好感跌破20，道侣关系解除，记入结仇`);
-        notes.push(`${n.name}离你而去`);
-      }
-    });
+    if (turns === 1) coolPartners(st, notes);
     const names = Object.keys(st.npcs);
     if (names.length > 80){
       names.sort((a, b) => st.npcs[a].seen - st.npcs[b].seen).slice(0, names.length - 80)
@@ -255,6 +256,22 @@
     }
     if (st.hp <= 0 && !st.ending) notes.push('气血归零');
     return {state: st, changes: diff(before, snapshot(st)), notes};
+  }
+
+  /* partners who are left alone too long cool off; under 20 they leave */
+  function coolPartners(st, notes){
+    Object.values(st.npcs).forEach(n => {
+      if (n.dead || n.rel !== '道侣') return;
+      if (st.turn - (n.coolAt || n.seen) >= 15){
+        n.fav = Math.max(-100, n.fav - 10); n.coolAt = st.turn;
+        st.pending.push(`道侣${n.name}已超过15回合未见面（上次第${n.seen}回合），好感降到${n.fav}`);
+      }
+      if (n.fav < 20){
+        n.rel = '仇人';
+        st.pending.push(`道侣${n.name}好感跌破20，道侣关系解除，记入结仇`);
+        notes.push(`${n.name}离你而去`);
+      }
+    });
   }
 
   function snapshot(st){

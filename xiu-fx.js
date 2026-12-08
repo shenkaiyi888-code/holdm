@@ -89,13 +89,14 @@
     layer.appendChild(el);
     setTimeout(() => el.remove(), ms);
   }
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const FX = {
-    breakthrough(name){ show('fx-break', `<i></i><i></i><b>${name}</b>`, 2600); },
-    stage(name){ show('fx-stage', `<b>${name}</b>`, 1600); },
+    breakthrough(name){ show('fx-break', `<i></i><i></i><b>${esc(name)}</b>`, 2600); },
+    stage(name){ show('fx-stage', `<b>${esc(name)}</b>`, 1600); },
     thunder(){ show('fx-thunder', '<svg viewBox="0 0 100 200" preserveAspectRatio="none"><path d="M58 0 L40 70 L55 72 L30 140 L48 142 L22 200"/></svg>', 1400); },
     souls(n){ show('fx-souls', Array.from({length: Math.min(8, Math.max(1, Math.ceil(n)))}, (_, i) => `<i style="--d:${i * 0.12}s;--x:${Math.round(rnd(-40, 40))}vw"></i>`).join(''), 2200); },
     wound(){ show('fx-wound', '', 1300); },
-    ending(name){ show('fx-end', `<b>${name}</b>`, 5200); },
+    ending(name){ show('fx-end', `<b>${esc(name)}</b>`, 5200); },
   };
   window.XiuFx = {setScene, ...FX};
 })();

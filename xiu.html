@@ -365,7 +365,8 @@ async function act(text){
     }
     const {story, data} = E.parseReply(raw);
     if (!story) throw new Error('这一回合什么也没写出来，点「重写」再来一次');
-    const res = E.settleTurn(game.state, pre, data || {});
+    // without a readable ledger nothing is settled: same turn, same numbers, pending notes kept
+    const res = data ? E.settleTurn(game.state, pre, data) : {state:game.state, changes:[], notes:[]};
     game.state = res.state;
     live.text = story;
     live.changes = res.changes; live.notes = res.notes;
