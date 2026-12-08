@@ -32,6 +32,85 @@ function adminOk(pw, ip){
   return crypto.timingSafeEqual(got, Buffer.from(ADMIN_HASH, 'hex'));
 }
 
+/* 九州修仙跑团 (/xiu)：只给自己玩的单人页面。浏览器保管存档，这里只做两件事：
+   核对口令，再带上系统提示词把对话转给 DeepSeek。API key 和口令都只在环境变量里。 */
+const XIU_PAGE = path.join(__dirname, 'xiu.html');
+const XIU_PROMPT_FILE = path.join(__dirname, 'xiu-prompt.md');
+const XIU_LIMIT = Math.max(1, +process.env.XIU_DAILY_LIMIT || 300);
+const xiuFails = new Map();
+const xiuUse = {day:'', count:0, inflight:0};
+function clientIp(req){ return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(); }
+function xiuAuth(req){
+  const want = process.env.XIU_PASSWORD || '';
+  if (!want) return {status:503, error:'服务器还没设置 XIU_PASSWORD'};
+  const ip = clientIp(req), now = Date.now();
+  const fails = (xiuFails.get(ip) || []).filter(t => now - t < 10 * 60000);
+  if (fails.length >= 8){ xiuFails.set(ip, fails); return {status:429, error:'口令错太多次了，十分钟后再试'}; }
+  const got = Buffer.from(String(req.headers['x-xiu-pass'] || ''));
+  const a = crypto.createHash('sha256').update(got).digest(), b = crypto.createHash('sha256').update(want).digest();
+  if (!crypto.timingSafeEqual(a, b)){ fails.push(now); xiuFails.set(ip, fails); return {status:403, error:'口令不对'}; }
+  xiuFails.delete(ip);
+  return null;
+}
+async function xiuTurn(req, res){
+  const deny = xiuAuth(req);
+  if (deny) return json(res, deny.status, {error:deny.error});
+  if (!process.env.DEEPSEEK_API_KEY) return json(res, 503, {error:'服务器还没设置 DEEPSEEK_API_KEY'});
+  const b = await readBody(req, 256 * 1024);
+  const msgs = (Array.isArray(b.messages) ? b.messages : []).slice(-24)
+    .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+    .map(m => ({role:m.role, content:m.content.slice(0, 20000)}));
+  if (!msgs.length || msgs[msgs.length - 1].role !== 'user') return json(res, 400, {error:'没有玩家行动'});
+  if (msgs.reduce((n, m) => n + m.content.length, 0) > 90000) return json(res, 413, {error:'上下文太长了'});
+  const now = Date.now(), day = new Date(now + 8 * 3600000).toISOString().slice(0, 10);
+  if (xiuUse.day !== day){ xiuUse.day = day; xiuUse.count = 0; }
+  if (xiuUse.count >= XIU_LIMIT) return json(res, 429, {error:`今天已经用了 ${XIU_LIMIT} 回合，明天再来`});
+  if (xiuUse.inflight >= 2) return json(res, 429, {error:'上一回合还没写完，稍等'});
+  xiuUse.count++; xiuUse.inflight++;
+  const ctrl = new AbortController();
+  res.on('close', () => { if (!res.writableEnded) ctrl.abort(); });
+  try {
+    const up = await fetch((process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com') + '/chat/completions', {
+      method:'POST', signal:ctrl.signal,
+      headers:{'Content-Type':'application/json', Authorization:'Bearer ' + process.env.DEEPSEEK_API_KEY},
+      body:JSON.stringify({
+        model:process.env.DEEPSEEK_MODEL || 'deepseek-flash',
+        messages:[{role:'system', content:fs.readFileSync(XIU_PROMPT_FILE, 'utf8')}, ...msgs],
+        stream:true, max_tokens:3000, temperature:1.0,
+        thinking:{type:'disabled'},
+      }),
+    });
+    if (!up.ok){
+      const t = (await up.text()).slice(0, 300);
+      xiuUse.count--;
+      return json(res, 502, {error:`DeepSeek 返回 ${up.status}：${t}`});
+    }
+    res.writeHead(200, {'Content-Type':'text/plain; charset=utf-8', 'Cache-Control':'no-store', 'X-Accel-Buffering':'no'});
+    const dec = new TextDecoder();
+    let buf = '';
+    for await (const chunk of up.body){
+      buf += dec.decode(chunk, {stream:true});
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0){
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (data === '[DONE]') continue;
+        try {
+          const c = JSON.parse(data).choices?.[0]?.delta?.content;
+          if (c) res.write(c);
+        } catch (e) {}
+      }
+    }
+    res.end();
+  } catch (e) {
+    if (!res.headersSent) json(res, 502, {error:'连不上 DeepSeek：' + e.message});
+    else res.end();
+  } finally {
+    xiuUse.inflight--;
+  }
+}
+
 /* room code -> {code, host, clients: Map(id -> {id, name, res, role, alive}), touched} */
 const rooms = new Map();
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -162,6 +241,19 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, {'Content-Type':'text/html; charset=utf-8', 'Cache-Control':'no-cache'});
       return res.end(html);
     }
+    if (req.method === 'GET' && (p === '/xiu' || p === '/xiu/' || p === '/xiu.html')){
+      res.writeHead(200, {'Content-Type':'text/html; charset=utf-8', 'Cache-Control':'no-cache', 'X-Robots-Tag':'noindex'});
+      return res.end(fs.readFileSync(XIU_PAGE));
+    }
+    if (req.method === 'GET' && (p === '/xiu-engine.js' || p === '/xiu-fx.js')){
+      res.writeHead(200, {'Content-Type':'text/javascript; charset=utf-8', 'Cache-Control':'no-cache'});
+      return res.end(fs.readFileSync(path.join(__dirname, p.slice(1))));
+    }
+    if (req.method === 'POST' && p === '/api/xiu/check'){
+      const deny = xiuAuth(req);
+      return deny ? json(res, deny.status, {error:deny.error}) : json(res, 200, {ok:true, model:process.env.DEEPSEEK_MODEL || 'deepseek-flash', key:!!process.env.DEEPSEEK_API_KEY});
+    }
+    if (req.method === 'POST' && p === '/api/xiu/turn') return await xiuTurn(req, res);
     const art = /^\/assets\/dealers\/(Sally|Nemo|Xiao_Nuo|Nai_Wa|Yi)\.png$/.exec(p);
     if ((req.method === 'GET' || req.method === 'HEAD') && art){
       res.writeHead(200, {'Content-Type':'image/png', 'Cache-Control':'public, max-age=604800'});
